@@ -1,0 +1,209 @@
+name: Package Go release assets for Debian/Ubuntu
+
+"on":
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: go-debs-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      GO_DOWNLOAD_BASE_URL: https://go.dev/dl
+      RELEASE_TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install packaging tools
+        run: |
+          set -Eeuo pipefail
+
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dpkg-dev wget
+
+          command -v dpkg >/dev/null
+          command -v dpkg-deb >/dev/null
+          command -v gh >/dev/null
+          command -v tar >/dev/null
+          command -v wget >/dev/null
+
+      - name: Download and package architectures
+        id: package
+        run: |
+          set -Eeuo pipefail
+          trap 'printf "Packaging failed at line %s.\n" "$LINENO" >&2' ERR
+
+          # Accept tags such as 1.26.1 or v1.26.1. Go archive names never
+          # contain the conventional leading "v".
+          asset_version="${RELEASE_TAG#v}"
+          if [[ ! "$asset_version" =~ ^[0-9][0-9A-Za-z.+~_-]*$ ]]; then
+            printf 'Unsupported release tag for a Debian version: %s\n' \
+              "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          dpkg --validate-version "$asset_version"
+          printf 'asset_version=%s\n' "$asset_version" >>"$GITHUB_OUTPUT"
+
+          readonly download_dir="$RUNNER_TEMP/go-downloads"
+          readonly build_dir="$RUNNER_TEMP/go-packages"
+          readonly output_dir="$GITHUB_WORKSPACE/dist"
+
+          rm -rf "$download_dir" "$build_dir" "$output_dir"
+          mkdir -p "$download_dir" "$build_dir" "$output_dir"
+
+          # upstream_arch:debian_arch:asset_arch
+          readonly targets=(
+            "amd64:amd64:amd64"
+            "arm64:arm64:arm64"
+            "386:i386:i386"
+            "armv6l:armhf:armhf"
+          )
+
+          urls=()
+          for target in "${targets[@]}"; do
+            IFS=: read -r upstream_arch _ _ <<<"$target"
+            archive="go${asset_version}.linux-${upstream_arch}.tar.gz"
+            urls+=("${GO_DOWNLOAD_BASE_URL}/${archive}")
+          done
+
+          wget \
+            --continue \
+            --https-only \
+            --secure-protocol=TLSv1_2 \
+            --timeout=30 \
+            --tries=5 \
+            --waitretry=5 \
+            --directory-prefix="$download_dir" \
+            "${urls[@]}"
+
+          for target in "${targets[@]}"; do
+            IFS=: read -r upstream_arch debian_arch asset_arch <<<"$target"
+
+            archive="go${asset_version}.linux-${upstream_arch}.tar.gz"
+            package_root="$build_dir/$debian_arch"
+            output_file="$output_dir/go-v${asset_version}-${asset_arch}.deb"
+
+            install -d -m 0755 \
+              "$package_root/DEBIAN" \
+              "$package_root/usr/bin" \
+              "$package_root/usr/local"
+
+            # Each official archive contains one top-level "go" directory.
+            tar \
+              --extract \
+              --gzip \
+              --file="$download_dir/$archive" \
+              --directory="$package_root/usr/local" \
+              --no-same-owner
+
+            ln -s ../local/go/bin/go "$package_root/usr/bin/go"
+            ln -s ../local/go/bin/gofmt "$package_root/usr/bin/gofmt"
+
+            installed_size="$(du -sk "$package_root/usr" | cut -f1)"
+            cat >"$package_root/DEBIAN/control" <<EOF
+          Package: go
+          Version: ${asset_version}
+          Section: devel
+          Priority: optional
+          Architecture: ${debian_arch}
+          Installed-Size: ${installed_size}
+          Maintainer: GitHub Actions <actions@github.com>
+          Homepage: https://go.dev/
+          Provides: golang-go
+          Conflicts: golang-go, gccgo-go
+          Replaces: golang-go, gccgo-go
+          Description: Official Go ${RELEASE_TAG} toolchain
+           Installs the official Go compiler, tools, and standard library under
+           /usr/local/go, with go and gofmt available from /usr/bin.
+          EOF
+            chmod 0644 "$package_root/DEBIAN/control"
+
+            dpkg-deb \
+              --root-owner-group \
+              --build \
+              "$package_root" \
+              "$output_file"
+
+            test "$(dpkg-deb --field "$output_file" Package)" = "go"
+            test "$(dpkg-deb --field "$output_file" Version)" = "$asset_version"
+            test "$(dpkg-deb --field "$output_file" Architecture)" = "$debian_arch"
+            dpkg-deb --contents "$output_file" >/dev/null
+          done
+
+          readonly expected_packages=(
+            "$output_dir/go-v${asset_version}-amd64.deb"
+            "$output_dir/go-v${asset_version}-arm64.deb"
+            "$output_dir/go-v${asset_version}-i386.deb"
+            "$output_dir/go-v${asset_version}-armhf.deb"
+          )
+
+          for package in "${expected_packages[@]}"; do
+            test -f "$package"
+          done
+
+          mapfile -t packages < <(
+            find "$output_dir" -maxdepth 1 -type f -name 'go-v*.deb' -print \
+              | sort
+          )
+          if (( ${#packages[@]} != ${#expected_packages[@]} )); then
+            printf 'Expected %s packages, found %s.\n' \
+              "${#expected_packages[@]}" "${#packages[@]}" >&2
+            exit 1
+          fi
+
+      - name: Upload packages to the GitHub release
+        env:
+          ASSET_VERSION: ${{ steps.package.outputs.asset_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          trap 'printf "Release upload failed at line %s.\n" "$LINENO" >&2' ERR
+
+          readonly packages=(
+            "$GITHUB_WORKSPACE/dist/go-v${ASSET_VERSION}-amd64.deb"
+            "$GITHUB_WORKSPACE/dist/go-v${ASSET_VERSION}-arm64.deb"
+            "$GITHUB_WORKSPACE/dist/go-v${ASSET_VERSION}-i386.deb"
+            "$GITHUB_WORKSPACE/dist/go-v${ASSET_VERSION}-armhf.deb"
+          )
+
+          for package in "${packages[@]}"; do
+            test -f "$package"
+          done
+
+          if ! gh release view \
+            "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            >/dev/null 2>&1; then
+            gh release create \
+              "$RELEASE_TAG" \
+              --verify-tag \
+              --generate-notes \
+              --title "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+          gh release upload \
+            "$RELEASE_TAG" \
+            "${packages[@]}" \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
